@@ -53,6 +53,45 @@ def check_http():
                     process.kill()
 
 
+def check_candidate(source):
+    migration = json.loads((ROOT / "k12/migrations/S0-S1.json").read_text(encoding="utf-8"))
+    assert migration["schema"] == 1
+    assert (migration["from"], migration["to"], migration["kind"]) == ("S0", "S1", "expand")
+    assert migration["accepts"] == ["S0", "S1"]
+
+    replica = source.with_name("candidate.sqlite")
+    original_bytes = source.read_bytes()
+    with (
+        closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as original,
+        closing(sqlite3.connect(replica)) as db,
+    ):
+        original.backup(db)
+        assert db.execute("SELECT id, value FROM qa_marker").fetchall() == MARKER_ROWS
+        assert db.execute("SELECT id FROM qa_legacy").fetchall() == []
+        assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'qa_added'").fetchone()
+        for sql in migration["checks"]:
+            assert all(row[0] for row in db.execute(sql).fetchall()), sql
+
+        copy_before = replica.read_bytes()
+        try:
+            db.executescript("BEGIN IMMEDIATE;\n" + migration["sql"])
+        except sqlite3.OperationalError as error:
+            assert error.sqlite_errorcode == sqlite3.SQLITE_ERROR
+            assert str(error) == "table qa_marker already exists", str(error)
+            db.rollback()
+        else:
+            raise AssertionError("The duplicate-table trial should fail")
+        assert replica.read_bytes() == copy_before
+
+        for sql in migration["checks"]:
+            assert all(row[0] for row in db.execute(sql).fetchall()), sql
+        assert db.execute("SELECT id, value FROM qa_marker").fetchall() == MARKER_ROWS
+        assert db.execute("SELECT id FROM qa_legacy").fetchall() == []
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    assert source.read_bytes() == original_bytes
+    return replica
+
+
 def check_sqlite():
     with tempfile.TemporaryDirectory(prefix="t13-sqlite-") as directory:
         path = Path(directory) / "db.sqlite"
@@ -61,6 +100,7 @@ def check_sqlite():
         with closing(sqlite3.connect(path)):
             pass
         prepare_database(path)
+        check_candidate(path)
         with closing(sqlite3.connect(path)) as db, db:
             assert db.execute("SELECT id, value FROM qa_marker").fetchall() == MARKER_ROWS
             assert db.execute("SELECT id FROM qa_legacy").fetchall() == []
